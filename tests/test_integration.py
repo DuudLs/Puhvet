@@ -1,5 +1,6 @@
 """End-to-end integration tests for ingestion -> devig -> +EV -> dedupe -> bet -> CLV."""
 
+import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -20,7 +21,7 @@ from src.db.schema import (
 )
 from src.engine.clv import calculate_clv
 from src.ingestion.odds_api import OddsApiClient
-from src.main import process_fetch_result, run_dry_run, run_live
+from src.main import configure_logging, process_fetch_result, run_dry_run, run_live
 from src.workers.clv_worker import ClvWorker
 
 
@@ -271,3 +272,10 @@ async def test_run_live_once_executes_single_cycle_with_eu_region(tmp_path: Path
     assert seen_regions == ["eu"]
     assert summary["snapshots"] == 6
     assert summary["signals"] == 1
+
+
+def test_configure_logging_suppresses_httpx_and_httpcore_info_logs() -> None:
+    """Verify httpx and httpcore loggers are clamped to WARNING to avoid URL secret leaks."""
+    configure_logging()
+    assert logging.getLogger("httpx").level == logging.WARNING
+    assert logging.getLogger("httpcore").level == logging.WARNING

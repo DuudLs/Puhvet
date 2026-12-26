@@ -590,12 +590,19 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint."""
+def configure_logging() -> None:
+    """Configure application logging while suppressing secret-bearing HTTP request logs."""
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint."""
+    configure_logging()
     args = _parse_args(argv)
     if args.dry_run:
         asyncio.run(run_dry_run())

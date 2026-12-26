@@ -132,8 +132,7 @@ def test_load_strategy_config_defaults() -> None:
     assert cfg.allowed_leagues == [
         "soccer_epl",
         "soccer_uefa_champs_league",
-        "tennis_atp",
-        "mma_ufc",
+        "mma_mixed_martial_arts",
         "basketball_nba",
         "basketball_euroleague",
     ]
