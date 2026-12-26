@@ -187,18 +187,41 @@ def test_build_signal_keyboard_and_parse_callback_data() -> None:
 
     buttons = [btn for row in markup.inline_keyboard for btn in row]
     assert [(b.text, b.callback_data) for b in buttons] == [
-        ("Log Paper Bet", "sig:paper:42"),
-        ("Log Real Bet", "sig:real:42"),
-        ("Skip", "sig:skip:42"),
+        ("Log Paper Bet", "p:42"),
+        ("Log Real Bet", "r:42"),
+        ("Skip", "s:42"),
     ]
+    for btn in buttons:
+        assert btn.callback_data is not None
+        assert len(btn.callback_data.encode("utf-8")) <= 64
 
-    assert parse_callback_data("sig:paper:42") == ("paper", 42)
-    assert parse_callback_data("sig:real:42") == ("real", 42)
-    assert parse_callback_data("sig:skip:42") == ("skip", 42)
+    assert parse_callback_data("p:42") == ("p", 42)
+    assert parse_callback_data("r:42") == ("r", 42)
+    assert parse_callback_data("s:42") == ("s", 42)
 
-    for invalid in ("bad", "sig:unknown:42", "sig:paper:abc", "sig:paper:0", "other:paper:1"):
+    for invalid in ("bad", "x:42", "p:abc", "p:0", "sig:paper:1"):
         with pytest.raises(ValueError):
             parse_callback_data(invalid)
+
+
+def test_callback_data_always_within_64_bytes() -> None:
+    huge_id = 10**18 - 1
+    markup = build_signal_keyboard(huge_id)
+    buttons = [btn for row in markup.inline_keyboard for btn in row]
+    for btn in buttons:
+        assert btn.callback_data is not None
+        assert len(btn.callback_data.encode("utf-8")) <= 64
+        action, parsed_id = parse_callback_data(btn.callback_data)
+        assert action in {"p", "r", "s"}
+        assert parsed_id == huge_id
+
+    oversized = "p:" + ("9" * 63)
+    assert len(oversized.encode("utf-8")) > 64
+    with pytest.raises(ValueError, match="64 bytes"):
+        parse_callback_data(oversized)
+
+    with pytest.raises(ValueError, match="64-byte"):
+        build_signal_keyboard(int("9" * 63))
 
 
 # ---------------------------------------------------------------------------
@@ -224,8 +247,22 @@ async def test_send_signal_sends_keyboard_and_persists_message_id() -> None:
     assert "bet365 @ 2.15" in call_kwargs["text"]
     markup = call_kwargs["reply_markup"]
     buttons = [btn for row in markup.inline_keyboard for btn in row]
-    assert [b.callback_data for b in buttons] == ["sig:paper:17", "sig:real:17", "sig:skip:17"]
+    assert [b.callback_data for b in buttons] == ["p:17", "r:17", "s:17"]
     repo.update_signal_telegram_message_id.assert_awaited_once_with(17, 9001)
+
+
+async def test_send_signal_rejects_zero_stake() -> None:
+    bot = MagicMock()
+    bot.send_message = AsyncMock()
+    repo = _make_repository_mock()
+    signal_bot = TelegramSignalBot(bot=bot, chat_id="-100111222", repository=repo)
+    zero_stake_signal = _make_signal(recommended_stake_eur=0.0)
+
+    with pytest.raises(ValueError, match="non-positive recommended_stake_eur"):
+        await signal_bot.send_signal(zero_stake_signal, signal_id=18)
+
+    bot.send_message.assert_not_awaited()
+    repo.update_signal_telegram_message_id.assert_not_awaited()
 
 
 async def test_handle_callback_log_paper_bet() -> None:
@@ -234,7 +271,7 @@ async def test_handle_callback_log_paper_bet() -> None:
     bot = MagicMock()
     signal_bot = TelegramSignalBot(bot=bot, chat_id="-100111222", repository=repo)
 
-    update = _make_callback_update(data="sig:paper:17", message_id=888)
+    update = _make_callback_update(data="p:17", message_id=888)
     await signal_bot.handle_callback(update, _make_context())
 
     update.callback_query.answer.assert_awaited_once()
@@ -271,7 +308,7 @@ async def test_handle_callback_log_real_bet_and_custom_tax_regime() -> None:
         bookmaker_tax_regimes={"pinnacle_alt": TaxRegime.OFFSHORE},
     )
 
-    update = _make_callback_update(data="sig:real:23", message_id=999)
+    update = _make_callback_update(data="r:23", message_id=999)
     await signal_bot.handle_callback(update, _make_context())
 
     saved_bet: BetRecord = repo.save_bet.await_args.args[0]
@@ -314,7 +351,7 @@ async def test_handle_callback_save_bet_without_signal_id_kwarg() -> None:
     repo = SimpleRepo(signal)
     signal_bot = TelegramSignalBot(bot=MagicMock(), chat_id="-100", repository=repo)
 
-    update = _make_callback_update(data="sig:paper:5", message_id=555)
+    update = _make_callback_update(data="p:5", message_id=555)
     await signal_bot.handle_callback(update, _make_context())
 
     assert len(repo.saved_bets) == 1
@@ -327,7 +364,7 @@ async def test_handle_callback_skip_does_not_persist_bet() -> None:
     repo = _make_repository_mock(signal=signal)
     signal_bot = TelegramSignalBot(bot=MagicMock(), chat_id="-100111222", repository=repo)
 
-    update = _make_callback_update(data="sig:skip:17", message_id=888)
+    update = _make_callback_update(data="s:17", message_id=888)
     await signal_bot.handle_callback(update, _make_context())
 
     update.callback_query.answer.assert_awaited_once()
@@ -343,7 +380,7 @@ async def test_handle_callback_missing_signal_and_invalid_payload() -> None:
     repo = _make_repository_mock(signal=None)
     signal_bot = TelegramSignalBot(bot=MagicMock(), chat_id="-100", repository=repo)
 
-    missing_update = _make_callback_update(data="sig:paper:999")
+    missing_update = _make_callback_update(data="p:999")
     await signal_bot.handle_callback(missing_update, _make_context())
     missing_update.callback_query.edit_message_text.assert_awaited_once_with(
         "Signal #999 not found."
@@ -439,6 +476,40 @@ def test_register_handlers_on_application() -> None:
     }
     assert command_names == {"stats", "exposure", "health"}
     assert any(isinstance(handler, CallbackQueryHandler) for handler in handlers)
+
+
+async def test_telegram_async_polling_lifecycle_never_calls_run_polling() -> None:
+    repo = _make_repository_mock()
+    signal_bot = TelegramSignalBot(bot=MagicMock(), chat_id="-100", repository=repo)
+
+    call_order: list[str] = []
+    app = MagicMock()
+    app.run_polling = MagicMock(side_effect=AssertionError("run_polling must never be called"))
+    app.initialize = AsyncMock(side_effect=lambda: call_order.append("initialize"))
+    app.start = AsyncMock(side_effect=lambda: call_order.append("start"))
+    app.stop = AsyncMock(side_effect=lambda: call_order.append("stop"))
+    app.shutdown = AsyncMock(side_effect=lambda: call_order.append("shutdown"))
+
+    updater = MagicMock()
+    updater.running = True
+    updater.start_polling = AsyncMock(
+        side_effect=lambda **_kw: call_order.append("updater.start_polling")
+    )
+    updater.stop = AsyncMock(side_effect=lambda: call_order.append("updater.stop"))
+    app.updater = updater
+
+    await signal_bot.start_polling(app)
+    await signal_bot.stop_polling(app)
+
+    app.run_polling.assert_not_called()
+    assert call_order == [
+        "initialize",
+        "start",
+        "updater.start_polling",
+        "updater.stop",
+        "stop",
+        "shutdown",
+    ]
 
 
 # ---------------------------------------------------------------------------

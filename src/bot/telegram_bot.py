@@ -12,10 +12,10 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 
 from src.core.models import BetMode, BetRecord, BetStatus, RulesProfile, Signal, TaxRegime
 
-CALLBACK_PREFIX = "sig"
-ACTION_PAPER = "paper"
-ACTION_REAL = "real"
-ACTION_SKIP = "skip"
+ACTION_PAPER = "p"
+ACTION_REAL = "r"
+ACTION_SKIP = "s"
+MAX_CALLBACK_DATA_BYTES = 64
 _VALID_ACTIONS = frozenset({ACTION_PAPER, ACTION_REAL, ACTION_SKIP})
 
 
@@ -104,6 +104,20 @@ def format_signal_message(signal: Signal | Any, *, status_note: str | None = Non
     return "\n".join(lines)
 
 
+def _encode_callback_data(action: str, signal_id: int) -> str:
+    """Build and validate compact Telegram callback_data within the 64-byte limit."""
+    if action not in _VALID_ACTIONS:
+        raise ValueError(f"Unsupported callback action: {action!r}")
+    if signal_id <= 0:
+        raise ValueError(f"signal_id must be positive, got {signal_id}")
+    data = f"{action}:{signal_id}"
+    if len(data.encode("utf-8")) > MAX_CALLBACK_DATA_BYTES:
+        raise ValueError(
+            f"callback_data exceeds Telegram's {MAX_CALLBACK_DATA_BYTES}-byte limit: {data!r}"
+        )
+    return data
+
+
 def build_signal_keyboard(signal_id: int) -> InlineKeyboardMarkup:
     """Build inline action buttons for a signal message."""
     return InlineKeyboardMarkup(
@@ -111,17 +125,17 @@ def build_signal_keyboard(signal_id: int) -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton(
                     "Log Paper Bet",
-                    callback_data=f"{CALLBACK_PREFIX}:{ACTION_PAPER}:{signal_id}",
+                    callback_data=_encode_callback_data(ACTION_PAPER, signal_id),
                 ),
                 InlineKeyboardButton(
                     "Log Real Bet",
-                    callback_data=f"{CALLBACK_PREFIX}:{ACTION_REAL}:{signal_id}",
+                    callback_data=_encode_callback_data(ACTION_REAL, signal_id),
                 ),
             ],
             [
                 InlineKeyboardButton(
                     "Skip",
-                    callback_data=f"{CALLBACK_PREFIX}:{ACTION_SKIP}:{signal_id}",
+                    callback_data=_encode_callback_data(ACTION_SKIP, signal_id),
                 ),
             ],
         ]
@@ -129,12 +143,15 @@ def build_signal_keyboard(signal_id: int) -> InlineKeyboardMarkup:
 
 
 def parse_callback_data(data: str) -> tuple[str, int]:
-    """Parse ``sig:<action>:<signal_id>`` callback data into ``(action, signal_id)``."""
+    """Parse ``<p|r|s>:<signal_id>`` callback data into ``(action, signal_id)``."""
+    if len(data.encode("utf-8")) > MAX_CALLBACK_DATA_BYTES:
+        raise ValueError(f"callback_data exceeds {MAX_CALLBACK_DATA_BYTES} bytes")
+
     parts = data.split(":")
-    if len(parts) != 3 or parts[0] != CALLBACK_PREFIX:
+    if len(parts) != 2:
         raise ValueError(f"Unsupported callback_data format: {data!r}")
 
-    action, raw_id = parts[1], parts[2]
+    action, raw_id = parts[0], parts[1]
     if action not in _VALID_ACTIONS:
         raise ValueError(f"Unsupported callback action: {action!r}")
 
@@ -308,6 +325,10 @@ class TelegramSignalBot:
 
     async def send_signal(self, signal: Signal, signal_id: int) -> int:
         """Send a signal alert with inline buttons and persist ``telegram_message_id``."""
+        if signal.recommended_stake_eur <= 0.0:
+            raise ValueError(
+                "Refusing to send Telegram signal with non-positive recommended_stake_eur"
+            )
         text = format_signal_message(signal)
         keyboard = build_signal_keyboard(signal_id)
         message = await self._bot.send_message(
@@ -439,15 +460,35 @@ class TelegramSignalBot:
         application.add_handler(CommandHandler("stats", self.stats_command))
         application.add_handler(CommandHandler("exposure", self.exposure_command))
         application.add_handler(CommandHandler("health", self.health_command))
-        application.add_handler(
-            CallbackQueryHandler(self.handle_callback, pattern=f"^{CALLBACK_PREFIX}:")
-        )
+        application.add_handler(CallbackQueryHandler(self.handle_callback, pattern=r"^[prs]:\d+$"))
 
     def build_application(self, token: str) -> Application[Any, Any, Any, Any, Any, Any]:
         """Create a configured ``telegram.ext.Application`` with all handlers registered."""
         application = Application.builder().token(token).build()
         self.register_handlers(application)
         return application
+
+    async def start_polling(
+        self,
+        application: Application[Any, Any, Any, Any, Any, Any],
+        *,
+        drop_pending_updates: bool = False,
+    ) -> None:
+        """Start PTB ``Application`` safely inside an already-running asyncio event loop."""
+        await application.initialize()
+        await application.start()
+        if application.updater is not None:
+            await application.updater.start_polling(drop_pending_updates=drop_pending_updates)
+
+    async def stop_polling(
+        self,
+        application: Application[Any, Any, Any, Any, Any, Any],
+    ) -> None:
+        """Gracefully stop polling and shut down a running PTB ``Application``."""
+        if application.updater is not None and application.updater.running:
+            await application.updater.stop()
+        await application.stop()
+        await application.shutdown()
 
     def _resolve_tax_regime(self, bookmaker: str) -> TaxRegime:
         return self._bookmaker_tax_regimes.get(bookmaker.lower(), self._default_tax_regime)

@@ -388,11 +388,13 @@ def test_steam_detection_and_signal() -> None:
         offered_odds=2.04,  # +2.0% EV (< 2.5% normal min, >= 1.5% steam min)
         soft_rules_profile=RulesProfile.SOCCER_90M_3WAY,
         devig_result=devig,
+        bankroll_eur=2000.0,
         steam_min_ev_pct=0.015,
     )
     assert steam_sig is not None
     assert steam_sig.signal_type == SignalType.STEAM
     assert steam_sig.ev_pct == pytest.approx(0.02)
+    assert steam_sig.recommended_stake_eur == pytest.approx(5.0)
 
 
 # ---------------------------------------------------------------------------
@@ -474,6 +476,40 @@ def test_kelly_rounding_and_event_exposure_cap() -> None:
         stake_rounding_step_eur=5.0,
     )
     assert stake_capped == 60.0
+
+    # When 0.25x Kelly raw stake < 5.0 EUR (e.g. 4.20 EUR -> rounds down to 0 EUR),
+    # calculate_kelly_stake returns 0.0 and evaluate_ev_signal filters the signal out.
+    # Bankroll 1000, offered 2.08, fair_prob 0.50 -> EV = 4%, full Kelly = 0.04/1.08 = 0.037037,
+    # 0.25x Kelly = 9.26 -> with bankroll 450, 0.25x Kelly = 4.17 EUR (< 5 EUR step -> 0.0 EUR)
+    assert (
+        calculate_kelly_stake(
+            offered_odds=2.08,
+            fair_prob=0.50,
+            bankroll_eur=450.0,
+            kelly_fraction=0.25,
+            max_event_exposure_pct=0.03,
+            stake_rounding_step_eur=5.0,
+        )
+        == 0.0
+    )
+    devig = _sample_devig_result(vig=0.02)
+    filtered_zero_stake = evaluate_ev_signal(
+        canonical_event_id="evt-small-stake",
+        sport="soccer",
+        league="soccer_epl",
+        market="h2h",
+        selection="home",
+        bookmaker="olybet",
+        offered_odds=2.08,
+        soft_rules_profile=RulesProfile.SOCCER_90M_3WAY,
+        devig_result=devig,
+        bankroll_eur=450.0,
+        kelly_fraction=0.25,
+        max_event_exposure_pct=0.03,
+        stake_rounding_step_eur=5.0,
+        min_ev_pct=0.025,
+    )
+    assert filtered_zero_stake is None
 
 
 # ---------------------------------------------------------------------------

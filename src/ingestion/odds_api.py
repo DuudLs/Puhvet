@@ -180,7 +180,7 @@ class OddsApiClient(OddsProvider):
         base_url: str = DEFAULT_ODDS_API_BASE_URL,
         sharp_sources: Collection[str] = DEFAULT_SHARP_SOURCES,
         normalizer: EntityNormalizer | None = None,
-        regions: str = "eu,uk",
+        regions: str = "eu",
         markets: str = "h2h,totals,spreads",
         low_quota_threshold_pct: float = LOW_QUOTA_THRESHOLD_PCT,
         client: httpx.AsyncClient | None = None,

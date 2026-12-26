@@ -332,6 +332,7 @@ async def run_ingestion_cycle(
     ops_alerter: OpsAlerter | None = None,
     dry_run: bool = False,
     now: datetime | None = None,
+    quota_state: dict[str, Any] | None = None,
 ) -> dict[str, int]:
     """Run one complete ingestion, strategy evaluation, and CLV capture pass."""
     current_time = now if now is not None else datetime.now(UTC)
@@ -350,6 +351,19 @@ async def run_ingestion_cycle(
                     now=current_time,
                 )
             continue
+
+        if quota_state is not None and fetch_result.quota is not None:
+            remaining = fetch_result.quota.requests_remaining
+            used = fetch_result.quota.requests_used
+            total = remaining + used if remaining is not None and used is not None else None
+            quota_state.update(
+                {
+                    "remaining": remaining,
+                    "used": used,
+                    "total": total,
+                    "remaining_pct": fetch_result.quota.remaining_pct,
+                }
+            )
 
         total_snapshots += len(fetch_result.snapshots)
         emitted = await process_fetch_result(
@@ -453,7 +467,8 @@ async def run_live(
     *,
     poll_sleep_seconds: float = 15.0,
     run_once: bool = False,
-) -> None:
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, int]:
     """Run the production async ingestion, signal, Telegram bot, and CLV loop."""
     config = app_config or load_app_config()
     if not config.settings.odds_api_key:
@@ -468,24 +483,53 @@ async def run_live(
     latest_quota: dict[str, Any] = {}
 
     async def _api_status() -> Mapping[str, Any]:
-        return latest_quota
+        return dict(latest_quota)
 
     telegram_bot: TelegramSignalBot | None = None
     ops_alerter: OpsAlerter | None = None
-    tg_client: Bot | None = None
+    tg_application: Any = None
+    tg_standalone_bot: Bot | None = None
 
     if config.settings.telegram_bot_token:
-        tg_client = Bot(token=config.settings.telegram_bot_token)
         if config.settings.telegram_chat_id:
-            telegram_bot = TelegramSignalBot(
-                bot=tg_client,
-                chat_id=config.settings.telegram_chat_id,
-                repository=repository,
-                api_status_provider=_api_status,
-            )
+            if run_once:
+                tg_standalone_bot = Bot(token=config.settings.telegram_bot_token)
+                await tg_standalone_bot.initialize()
+                telegram_bot = TelegramSignalBot(
+                    bot=tg_standalone_bot,
+                    chat_id=config.settings.telegram_chat_id,
+                    repository=repository,
+                    api_status_provider=_api_status,
+                )
+            else:
+                temp_bot = TelegramSignalBot(
+                    bot=Bot(token=config.settings.telegram_bot_token),
+                    chat_id=config.settings.telegram_chat_id,
+                    repository=repository,
+                    api_status_provider=_api_status,
+                )
+                tg_application = temp_bot.build_application(config.settings.telegram_bot_token)
+                telegram_bot = TelegramSignalBot(
+                    bot=tg_application.bot,
+                    chat_id=config.settings.telegram_chat_id,
+                    repository=repository,
+                    api_status_provider=_api_status,
+                )
+                tg_application.handlers[0].clear()
+                telegram_bot.register_handlers(tg_application)
+                await telegram_bot.start_polling(tg_application, drop_pending_updates=False)
+
         if config.settings.telegram_ops_chat_id:
+            ops_bot = (
+                tg_application.bot
+                if tg_application is not None
+                else tg_standalone_bot or Bot(token=config.settings.telegram_bot_token)
+            )
+            if tg_application is None and tg_standalone_bot is None:
+                tg_standalone_bot = ops_bot
+                await tg_standalone_bot.initialize()
             ops_alerter = OpsAlerter(
-                bot=tg_client,
+                bot=ops_bot,
                 ops_chat_id=config.settings.telegram_ops_chat_id,
             )
 
@@ -495,15 +539,17 @@ async def run_live(
         sharp_books=config.strategy.sharp_books,
     )
 
+    last_summary = {"snapshots": 0, "signals": 0, "clv_updated": 0}
     try:
         await init_db(engine)
         async with OddsApiClient(
             api_key=config.settings.odds_api_key,
             sharp_sources=config.strategy.sharp_books,
             normalizer=EntityNormalizer(),
+            transport=transport,
         ) as provider:
             while True:
-                await run_ingestion_cycle(
+                last_summary = await run_ingestion_cycle(
                     provider=provider,
                     leagues=config.strategy.allowed_leagues,
                     repository=repository,
@@ -515,11 +561,17 @@ async def run_live(
                     telegram_bot=telegram_bot,
                     ops_alerter=ops_alerter,
                     dry_run=False,
+                    quota_state=latest_quota,
                 )
                 if run_once:
                     break
                 await asyncio.sleep(poll_sleep_seconds)
+        return last_summary
     finally:
+        if tg_application is not None and telegram_bot is not None:
+            await telegram_bot.stop_polling(tg_application)
+        elif tg_standalone_bot is not None:
+            await tg_standalone_bot.shutdown()
         await engine.dispose()
 
 

@@ -2,10 +2,12 @@
 
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 from sqlalchemy import select
 
+from src.bot.telegram_bot import TelegramSignalBot
 from src.core.config import AppConfig, Settings, StrategyConfig, load_strategy_config
 from src.core.models import BetMode, BetRecord, DevigMethod, RulesProfile, TaxRegime
 from src.db.repository import BettingRepository
@@ -18,7 +20,7 @@ from src.db.schema import (
 )
 from src.engine.clv import calculate_clv
 from src.ingestion.odds_api import OddsApiClient
-from src.main import process_fetch_result, run_dry_run
+from src.main import process_fetch_result, run_dry_run, run_live
 from src.workers.clv_worker import ClvWorker
 
 
@@ -193,3 +195,79 @@ async def test_dry_run_mode_executes_cleanly(capsys) -> None:
     assert summary["clv_updated"] == 1
     assert "[DRY-RUN SIGNAL #" in captured
     assert "[DRY-RUN SUMMARY]" in captured
+
+
+async def test_zero_stake_signal_is_not_sent_to_telegram(tmp_path: Path) -> None:
+    """Signals whose 0.25x Kelly stake rounds down below 5 EUR must not go to Telegram."""
+    now = datetime(2026, 12, 26, 20, 0, tzinfo=UTC)
+    engine = create_sqlite_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'zero_stake.db'}")
+    session_factory = create_async_session_factory(engine)
+    repository = BettingRepository(session_factory)
+    strategy = load_strategy_config("config/strategy_config.yaml")
+
+    mock_tg = MagicMock(spec=TelegramSignalBot)
+    mock_tg.send_signal = AsyncMock()
+
+    try:
+        await init_db(engine)
+        transport = _build_mock_odds_api_transport(now)
+        async with OddsApiClient(
+            api_key="test-key",
+            sharp_sources=strategy.sharp_books,
+            transport=transport,
+        ) as client:
+            fetch_result = await client.fetch_odds(sport="soccer_epl")
+
+        # Bankroll 150 EUR -> 0.25x Kelly on ~9% EV at 2.28 is ~2.6 EUR -> rounds to 0 EUR.
+        emitted = await process_fetch_result(
+            fetch_result,
+            repository=repository,
+            strategy=strategy,
+            bankroll_eur=150.0,
+            kelly_fraction=0.25,
+            max_event_exposure_pct=0.03,
+            telegram_bot=mock_tg,
+            now=now,
+        )
+        assert emitted == []
+        mock_tg.send_signal.assert_not_awaited()
+        assert await repository.list_signals() == []
+    finally:
+        await engine.dispose()
+
+
+async def test_run_live_once_executes_single_cycle_with_eu_region(tmp_path: Path) -> None:
+    """Verify `--once` runs exactly one ingestion cycle with regions=eu and exits."""
+    now = datetime(2026, 12, 26, 20, 0, tzinfo=UTC)
+    seen_regions: list[str] = []
+    seen_paths: list[str] = []
+
+    base_transport = _build_mock_odds_api_transport(now)
+
+    def _recording_handler(request: httpx.Request) -> httpx.Response:
+        seen_regions.append(request.url.params.get("regions", ""))
+        seen_paths.append(request.url.path)
+        return base_transport.handle_request(request)
+
+    app_cfg = AppConfig(
+        settings=Settings(
+            _env_file=None,
+            odds_api_key="live-smoke-key",
+            db_path=str(tmp_path / "once_smoke.db"),
+            bankroll_eur=1000.0,
+            kelly_fraction=0.25,
+        ),
+        strategy=load_strategy_config("config/strategy_config.yaml"),
+    )
+    app_cfg.strategy.allowed_leagues = ["soccer_epl"]
+
+    summary = await run_live(
+        app_config=app_cfg,
+        run_once=True,
+        transport=httpx.MockTransport(_recording_handler),
+    )
+
+    assert seen_paths == ["/v4/sports/soccer_epl/odds"]
+    assert seen_regions == ["eu"]
+    assert summary["snapshots"] == 6
+    assert summary["signals"] == 1

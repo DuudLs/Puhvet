@@ -117,6 +117,7 @@ async def test_odds_api_quota_alert_below_15_percent(caplog: pytest.LogCaptureFi
     async def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/v4/sports/soccer_epl/odds"
         assert request.url.params["apiKey"] == "secret-key"
+        assert request.url.params["regions"] == "eu"
         assert request.url.params["oddsFormat"] == "decimal"
         return _json_response(
             sample_payload,

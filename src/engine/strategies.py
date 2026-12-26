@@ -187,6 +187,8 @@ def evaluate_ev_signal(
         current_event_exposure_eur=current_event_exposure_eur,
         stake_rounding_step_eur=stake_rounding_step_eur,
     )
+    if stake_eur <= 0.0:
+        return None
 
     resolved_dedupe_key = (
         dedupe_key
