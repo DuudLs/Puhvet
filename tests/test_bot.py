@@ -473,6 +473,46 @@ async def test_health_command_reports_heartbeat_and_api_quota() -> None:
     assert "Feed Status: STALE" in stale_reply
 
 
+async def test_update_signal_trap_block_and_audit_command() -> None:
+    bot = MagicMock()
+    bot.edit_message_text = AsyncMock(return_value=MagicMock())
+    repo = _make_repository_mock()
+
+    async def custom_audit() -> str:
+        return "Weekly Quant Audit\n7d Bets: 4 | CLV: +2.10%"
+
+    signal_bot = TelegramSignalBot(
+        bot=bot,
+        chat_id="-100111222",
+        repository=repo,
+        audit_provider=custom_audit,
+    )
+    signal = _make_signal()
+
+    await signal_bot.update_signal_trap_block(
+        signal,
+        signal_id=17,
+        message_id=9001,
+        trap_block="🟢 Trap check (low): Full squad available",
+        sharp_source="pinnacle",
+        also_at=[("coolbet", 2.12, 0.071)],
+    )
+    bot.edit_message_text.assert_awaited_once()
+    edit_kwargs = bot.edit_message_text.await_args.kwargs
+    assert edit_kwargs["chat_id"] == "-100111222"
+    assert edit_kwargs["message_id"] == 9001
+    assert "🟢 Trap check (low): Full squad available" in edit_kwargs["text"]
+    assert "Sharp: pinnacle (vig: 2.10%)" in edit_kwargs["text"]
+    assert "Also @: coolbet 2.12 (+7.1%)" in edit_kwargs["text"]
+    assert isinstance(edit_kwargs["reply_markup"], InlineKeyboardMarkup)
+
+    audit_update = _make_command_update()
+    await signal_bot.audit_command(audit_update, _make_context())
+    audit_update.effective_message.reply_text.assert_awaited_once_with(
+        "Weekly Quant Audit\n7d Bets: 4 | CLV: +2.10%"
+    )
+
+
 def test_register_handlers_on_application() -> None:
     repo = _make_repository_mock()
     signal_bot = TelegramSignalBot(bot=MagicMock(), chat_id="-100", repository=repo)
@@ -487,7 +527,7 @@ def test_register_handlers_on_application() -> None:
         if isinstance(handler, CommandHandler)
         for cmd in handler.commands
     }
-    assert command_names == {"stats", "exposure", "health"}
+    assert command_names == {"stats", "exposure", "health", "audit"}
     assert any(isinstance(handler, CallbackQueryHandler) for handler in handlers)
 
 

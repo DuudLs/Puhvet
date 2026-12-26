@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
+import os
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -14,6 +16,7 @@ from typing import Any
 import httpx
 from telegram import Bot
 
+from src.agents.trap_check import TrapCheckRunner, format_trap_block
 from src.bot.ops import OpsAlerter
 from src.bot.telegram_bot import TelegramSignalBot
 from src.core.config import AppConfig, StrategyConfig, load_app_config
@@ -40,8 +43,10 @@ from src.engine.strategies import RulesProfileMismatchError, evaluate_ev_signal
 from src.ingestion.base import FetchOddsResult, OddsProvider
 from src.ingestion.normalizer import EntityNormalizer
 from src.ingestion.odds_api import OddsApiClient
+from src.ingestion.scores import OddsApiScoresClient
 from src.workers.clv_worker import ClvWorker
 from src.workers.dedupe import build_dedupe_key, should_emit_signal_for_key
+from src.workers.settlement_worker import SettlementWorker
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +124,52 @@ def _select_sharp_market_odds(
     return None
 
 
+async def _run_trap_check_and_update(
+    *,
+    trap_runner: TrapCheckRunner,
+    repository: BettingRepository,
+    telegram_bot: TelegramSignalBot | None,
+    signal: Signal,
+    signal_id: int,
+    telegram_msg_id: int | None,
+    sharp_source: str,
+    alternatives: Sequence[Signal],
+    home_team: str | None = None,
+    away_team: str | None = None,
+) -> None:
+    """Run async trap check in background, store trap_status, and edit Telegram message."""
+    result = await trap_runner.check_signal(
+        signal,
+        home_team=home_team,
+        away_team=away_team,
+    )
+    try:
+        await repository.update_signal_trap_status(signal_id, result.risk_level)
+    except Exception as exc:
+        logger.warning(
+            "Failed to persist trap_status for signal_id=%s: %s",
+            signal_id,
+            type(exc).__name__,
+        )
+
+    if telegram_bot is not None and telegram_msg_id is not None:
+        try:
+            await telegram_bot.update_signal_trap_block(
+                signal,
+                signal_id,
+                telegram_msg_id,
+                format_trap_block(result),
+                sharp_source=sharp_source,
+                also_at=alternatives,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to edit Telegram message %s with trap block: %s",
+                telegram_msg_id,
+                type(exc).__name__,
+            )
+
+
 async def process_fetch_result(
     fetch_result: FetchOddsResult,
     *,
@@ -129,6 +180,8 @@ async def process_fetch_result(
     max_event_exposure_pct: float,
     telegram_bot: TelegramSignalBot | None = None,
     ops_alerter: OpsAlerter | None = None,
+    trap_runner: TrapCheckRunner | None = None,
+    background_tasks: set[asyncio.Task[Any]] | None = None,
     dry_run: bool = False,
     now: datetime | None = None,
 ) -> list[tuple[SignalRow, Signal]]:
@@ -145,8 +198,10 @@ async def process_fetch_result(
             )
 
     event_meta: dict[str, tuple[str, str]] = {}
+    event_teams: dict[str, tuple[str, str]] = {}
     for event in fetch_result.events:
         event_meta[event.canonical_event_id] = (event.sport, event.league)
+        event_teams[event.canonical_event_id] = (event.home_team, event.away_team)
         await repository.upsert_canonical_event(
             CanonicalEventRow(
                 canonical_event_id=event.canonical_event_id,
@@ -294,6 +349,28 @@ async def process_fetch_result(
                 sharp_source=best_sharp_book,
                 also_at=alternatives,
             )
+            if trap_runner is not None:
+                home_team, away_team = event_teams.get(
+                    best_signal.canonical_event_id,
+                    (None, None),
+                )
+                task = asyncio.create_task(
+                    _run_trap_check_and_update(
+                        trap_runner=trap_runner,
+                        repository=repository,
+                        telegram_bot=telegram_bot,
+                        signal=best_signal,
+                        signal_id=saved_row.id,
+                        telegram_msg_id=telegram_msg_id,
+                        sharp_source=best_sharp_book,
+                        alternatives=alternatives,
+                        home_team=home_team,
+                        away_team=away_team,
+                    )
+                )
+                if background_tasks is not None:
+                    background_tasks.add(task)
+                    task.add_done_callback(background_tasks.discard)
 
         # Persist covered alternatives with sent_at so subsequent cycles honor their cooldown.
         for alt_signal in alternatives:
@@ -383,6 +460,8 @@ async def run_ingestion_cycle(
     clv_worker: ClvWorker | None = None,
     telegram_bot: TelegramSignalBot | None = None,
     ops_alerter: OpsAlerter | None = None,
+    trap_runner: TrapCheckRunner | None = None,
+    background_tasks: set[asyncio.Task[Any]] | None = None,
     dry_run: bool = False,
     now: datetime | None = None,
     quota_state: dict[str, Any] | None = None,
@@ -428,6 +507,8 @@ async def run_ingestion_cycle(
             max_event_exposure_pct=max_event_exposure_pct,
             telegram_bot=telegram_bot,
             ops_alerter=ops_alerter,
+            trap_runner=trap_runner,
+            background_tasks=background_tasks,
             dry_run=dry_run,
             now=current_time,
         )
@@ -519,10 +600,12 @@ async def run_live(
     app_config: AppConfig | None = None,
     *,
     poll_sleep_seconds: float = 15.0,
+    settlement_interval_seconds: float = 1800.0,
     run_once: bool = False,
     transport: httpx.AsyncBaseTransport | None = None,
+    trap_runner: TrapCheckRunner | None = None,
 ) -> dict[str, int]:
-    """Run the production async ingestion, signal, Telegram bot, and CLV loop."""
+    """Run the production async ingestion, signal, Telegram bot, settlement, and CLV loop."""
     config = app_config or load_app_config()
     if not config.settings.odds_api_key:
         raise ValueError("ODDS_API_KEY must be set when running outside --dry-run mode")
@@ -591,17 +674,30 @@ async def run_live(
         devig_method=config.strategy.devig_method,
         sharp_books=config.strategy.sharp_books,
     )
+    active_trap_runner = trap_runner or TrapCheckRunner(
+        cli_command=os.getenv("TRAP_CHECK_CLI"),
+    )
+    background_tasks: set[asyncio.Task[Any]] = set()
+    last_settlement_at: datetime | None = datetime.now(UTC)
 
     last_summary = {"snapshots": 0, "signals": 0, "clv_updated": 0}
     try:
         await init_db(engine)
-        async with OddsApiClient(
-            api_key=config.settings.odds_api_key,
-            sharp_sources=config.strategy.sharp_books,
-            normalizer=EntityNormalizer(),
-            transport=transport,
-        ) as provider:
+        async with (
+            OddsApiClient(
+                api_key=config.settings.odds_api_key,
+                sharp_sources=config.strategy.sharp_books,
+                normalizer=EntityNormalizer(),
+                transport=transport,
+            ) as provider,
+            OddsApiScoresClient(
+                api_key=config.settings.odds_api_key,
+                transport=transport,
+            ) as scores_client,
+        ):
+            settlement_worker = SettlementWorker(repository, scores_client)
             while True:
+                cycle_now = datetime.now(UTC)
                 last_summary = await run_ingestion_cycle(
                     provider=provider,
                     leagues=config.strategy.allowed_leagues,
@@ -613,14 +709,45 @@ async def run_live(
                     clv_worker=clv_worker,
                     telegram_bot=telegram_bot,
                     ops_alerter=ops_alerter,
+                    trap_runner=active_trap_runner,
+                    background_tasks=background_tasks,
                     dry_run=False,
+                    now=cycle_now,
                     quota_state=latest_quota,
                 )
                 if run_once:
+                    if background_tasks:
+                        await asyncio.gather(*list(background_tasks), return_exceptions=True)
                     break
+
+                if (
+                    last_settlement_at is None
+                    or (cycle_now - last_settlement_at).total_seconds()
+                    >= settlement_interval_seconds
+                ):
+                    try:
+                        await settlement_worker.run_once(
+                            config.strategy.allowed_leagues,
+                            now=cycle_now,
+                        )
+                        last_settlement_at = cycle_now
+                    except Exception as exc:
+                        logger.exception("Settlement cycle failed: %s", exc)
+                        if ops_alerter is not None:
+                            await ops_alerter.record_exception(
+                                exc,
+                                context="settlement",
+                                now=cycle_now,
+                            )
+
                 await asyncio.sleep(poll_sleep_seconds)
         return last_summary
     finally:
+        for task in list(background_tasks):
+            if not task.done():
+                task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
         if tg_application is not None and telegram_bot is not None:
             await telegram_bot.stop_polling(tg_application)
         elif tg_standalone_bot is not None:

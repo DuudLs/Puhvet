@@ -11,6 +11,11 @@ from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
 
 from src.core.models import BetMode, BetRecord, BetStatus, RulesProfile, Signal, TaxRegime
+from src.workers.quant_audit import (
+    WeeklyAuditReport,
+    format_weekly_audit_report,
+    generate_weekly_audit,
+)
 
 ACTION_PAPER = "p"
 ACTION_REAL = "r"
@@ -37,6 +42,10 @@ class BotRepositoryProtocol(Protocol):
 
 
 ApiStatusProvider = Callable[[], Mapping[str, Any] | Awaitable[Mapping[str, Any]]]
+AuditProvider = Callable[
+    [],
+    WeeklyAuditReport | str | Awaitable[WeeklyAuditReport | str],
+]
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -98,6 +107,7 @@ def format_signal_message(
     status_note: str | None = None,
     sharp_source: str | None = None,
     also_at: Sequence[Signal | tuple[str, float, float]] | None = None,
+    trap_block: str | None = None,
 ) -> str:
     """Format an actionable betting signal for fast Telegram reading."""
     signal_type = _get_field(signal, "signal_type", default="ev")
@@ -130,6 +140,8 @@ def format_signal_message(
     also_line = _format_also_at_line(also_at)
     if also_line:
         lines.append(also_line)
+    if trap_block:
+        lines.extend(["", trap_block.strip()])
     if status_note:
         lines.extend(["", f"Status: {status_note}"])
     return "\n".join(lines)
@@ -342,6 +354,7 @@ class TelegramSignalBot:
         bookmaker_tax_regimes: Mapping[str, TaxRegime] | None = None,
         default_tax_regime: TaxRegime = TaxRegime.EMTA_LICENSED,
         api_status_provider: ApiStatusProvider | None = None,
+        audit_provider: AuditProvider | None = None,
         feed_down_threshold_seconds: float = 300.0,
     ) -> None:
         self._bot = bot
@@ -352,6 +365,7 @@ class TelegramSignalBot:
         }
         self._default_tax_regime = default_tax_regime
         self._api_status_provider = api_status_provider
+        self._audit_provider = audit_provider
         self._feed_down_threshold_seconds = feed_down_threshold_seconds
 
     async def send_signal(
@@ -377,6 +391,30 @@ class TelegramSignalBot:
         message_id = int(message.message_id)
         await self._repository.update_signal_telegram_message_id(signal_id, message_id)
         return message_id
+
+    async def update_signal_trap_block(
+        self,
+        signal: Signal,
+        signal_id: int,
+        message_id: int,
+        trap_block: str,
+        *,
+        sharp_source: str | None = None,
+        also_at: Sequence[Signal | tuple[str, float, float]] | None = None,
+    ) -> None:
+        """Edit an existing signal message to append the async trap-check risk block."""
+        updated_text = format_signal_message(
+            signal,
+            sharp_source=sharp_source,
+            also_at=also_at,
+            trap_block=trap_block,
+        )
+        await self._bot.edit_message_text(
+            chat_id=self._chat_id,
+            message_id=message_id,
+            text=updated_text,
+            reply_markup=build_signal_keyboard(signal_id),
+        )
 
     async def handle_callback(
         self,
@@ -493,11 +531,22 @@ class TelegramSignalBot:
         )
         await self._reply(update, text)
 
+    async def audit_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Handle `/audit` by running the weekly quant audit and replying with the report."""
+        del context
+        report_text = await self._get_audit_report_text()
+        await self._reply(update, report_text)
+
     def register_handlers(self, application: Application[Any, Any, Any, Any, Any, Any]) -> None:
         """Register command and inline callback handlers on a PTB ``Application``."""
         application.add_handler(CommandHandler("stats", self.stats_command))
         application.add_handler(CommandHandler("exposure", self.exposure_command))
         application.add_handler(CommandHandler("health", self.health_command))
+        application.add_handler(CommandHandler("audit", self.audit_command))
         application.add_handler(CallbackQueryHandler(self.handle_callback, pattern=r"^[prs]:\d+$"))
 
     def build_application(self, token: str) -> Application[Any, Any, Any, Any, Any, Any]:
@@ -548,6 +597,22 @@ class TelegramSignalBot:
         if inspect.isawaitable(result):
             return await result
         return result
+
+    async def _get_audit_report_text(self) -> str:
+        if self._audit_provider is not None:
+            result = self._audit_provider()
+            if inspect.isawaitable(result):
+                result = await result
+            if isinstance(result, str):
+                return result
+            return format_weekly_audit_report(result)
+
+        session_factory = getattr(self._repository, "session_factory", None)
+        if session_factory is None:
+            return "Weekly quant audit unavailable: repository does not expose session_factory."
+
+        report = await generate_weekly_audit(session_factory)
+        return format_weekly_audit_report(report)
 
     async def _reply(self, update: Update, text: str) -> None:
         message = update.effective_message or update.message

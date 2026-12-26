@@ -399,6 +399,18 @@ class BettingRepository:
             )
             await session.commit()
 
+    async def update_signal_trap_status(
+        self,
+        signal_id: int,
+        trap_status: str,
+    ) -> None:
+        """Store the asynchronous trap-check risk status on a signal row."""
+        async with self._session_factory() as session:
+            await session.execute(
+                update(SignalRow).where(SignalRow.id == signal_id).values(trap_status=trap_status)
+            )
+            await session.commit()
+
     async def delete_signal(self, signal_id: int) -> bool:
         """Delete a signal by primary key."""
         async with self._session_factory() as session:

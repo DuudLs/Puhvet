@@ -1,5 +1,6 @@
 """End-to-end integration tests for ingestion -> devig -> +EV -> dedupe -> bet -> CLV."""
 
+import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -9,6 +10,7 @@ import httpx
 import pytest
 from sqlalchemy import select
 
+from src.agents.trap_check import TrapCheckResult, TrapCheckRunner
 from src.bot.telegram_bot import TelegramSignalBot
 from src.core.config import AppConfig, Settings, StrategyConfig, load_strategy_config
 from src.core.models import BetMode, BetRecord, DevigMethod, RulesProfile, TaxRegime
@@ -435,5 +437,70 @@ async def test_grouped_alerts_soft_bookmaker_allowlist_and_exchange_commission(
         )
         assert emitted_next == []
         assert mock_tg.send_signal.await_count == 1
+    finally:
+        await engine.dispose()
+
+
+async def test_async_trap_check_updates_db_and_edits_telegram_message(tmp_path: Path) -> None:
+    """Verify trap check runs asynchronously after initial Telegram signal dispatch."""
+    now = datetime(2026, 12, 26, 20, 0, tzinfo=UTC)
+    engine = create_sqlite_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'trap.db'}")
+    session_factory = create_async_session_factory(engine)
+    repository = BettingRepository(session_factory)
+    strategy = load_strategy_config("config/strategy_config.yaml")
+
+    mock_tg = MagicMock(spec=TelegramSignalBot)
+    mock_tg.send_signal = AsyncMock(return_value=555)
+    mock_tg.update_signal_trap_block = AsyncMock()
+
+    mock_trap_runner = MagicMock(spec=TrapCheckRunner)
+    mock_trap_runner.check_signal = AsyncMock(
+        return_value=TrapCheckResult(
+            risk_level="low",
+            summary="No late injuries or lineup rotations reported.",
+            sources=["bbc.com"],
+        )
+    )
+    bg_tasks: set[asyncio.Task[object]] = set()
+
+    try:
+        await init_db(engine)
+        async with OddsApiClient(
+            api_key="test-key",
+            sharp_sources=strategy.sharp_books,
+            transport=_build_mock_odds_api_transport(now),
+        ) as client:
+            fetch_result = await client.fetch_odds(sport="soccer_epl")
+
+        emitted = await process_fetch_result(
+            fetch_result,
+            repository=repository,
+            strategy=strategy,
+            bankroll_eur=1000.0,
+            kelly_fraction=0.25,
+            max_event_exposure_pct=0.03,
+            telegram_bot=mock_tg,
+            trap_runner=mock_trap_runner,
+            background_tasks=bg_tasks,
+            now=now,
+        )
+        assert len(emitted) == 1
+        saved_row, _ = emitted[0]
+        mock_tg.send_signal.assert_awaited_once()
+
+        # Wait for background trap-check task to complete
+        if bg_tasks:
+            await asyncio.gather(*list(bg_tasks))
+
+        mock_trap_runner.check_signal.assert_awaited_once()
+        mock_tg.update_signal_trap_block.assert_awaited_once()
+        trap_args = mock_tg.update_signal_trap_block.await_args
+        assert trap_args.args[1] == saved_row.id
+        assert trap_args.args[2] == 555
+        assert "🟢 Trap check (low): No late injuries" in trap_args.args[3]
+
+        refreshed = await repository.get_signal(saved_row.id)
+        assert refreshed is not None
+        assert refreshed.trap_status == "low"
     finally:
         await engine.dispose()
