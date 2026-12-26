@@ -1,0 +1,195 @@
+"""End-to-end integration tests for ingestion -> devig -> +EV -> dedupe -> bet -> CLV."""
+
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import httpx
+from sqlalchemy import select
+
+from src.core.config import AppConfig, Settings, StrategyConfig, load_strategy_config
+from src.core.models import BetMode, BetRecord, DevigMethod, RulesProfile, TaxRegime
+from src.db.repository import BettingRepository
+from src.db.schema import (
+    BetRow,
+    SignalRow,
+    create_async_session_factory,
+    create_sqlite_async_engine,
+    init_db,
+)
+from src.engine.clv import calculate_clv
+from src.ingestion.odds_api import OddsApiClient
+from src.main import process_fetch_result, run_dry_run
+from src.workers.clv_worker import ClvWorker
+
+
+def _build_mock_odds_api_transport(now: datetime) -> httpx.MockTransport:
+    kickoff = (now + timedelta(minutes=1)).isoformat().replace("+00:00", "Z")
+    updated = now.isoformat().replace("+00:00", "Z")
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        payload = [
+            {
+                "id": "epl_int_1",
+                "sport_key": "soccer_epl",
+                "commence_time": kickoff,
+                "home_team": "Arsenal",
+                "away_team": "Chelsea",
+                "bookmakers": [
+                    {
+                        "key": "pinnacle",
+                        "last_update": updated,
+                        "markets": [
+                            {
+                                "key": "h2h",
+                                "last_update": updated,
+                                "outcomes": [
+                                    {"name": "Arsenal", "price": 2.04},
+                                    {"name": "Draw", "price": 3.55},
+                                    {"name": "Chelsea", "price": 3.85},
+                                ],
+                            }
+                        ],
+                    },
+                    {
+                        "key": "olybet",
+                        "last_update": updated,
+                        "markets": [
+                            {
+                                "key": "h2h",
+                                "last_update": updated,
+                                "outcomes": [
+                                    {"name": "Arsenal", "price": 2.28},
+                                    {"name": "Draw", "price": 3.30},
+                                    {"name": "Chelsea", "price": 3.40},
+                                ],
+                            }
+                        ],
+                    },
+                ],
+            }
+        ]
+        return httpx.Response(
+            status_code=200,
+            json=payload,
+            headers={"x-requests-remaining": "500", "x-requests-used": "10"},
+        )
+
+    return httpx.MockTransport(_handler)
+
+
+async def test_end_to_end_pipeline_snapshot_to_clv(tmp_path: Path) -> None:
+    """Verify snapshot -> worst_case devig -> +EV signal -> dedupe -> paper bet -> CLV."""
+    now = datetime(2026, 12, 26, 20, 0, tzinfo=UTC)
+    db_file = tmp_path / "integration.db"
+    engine = create_sqlite_async_engine(f"sqlite+aiosqlite:///{db_file}")
+    session_factory = create_async_session_factory(engine)
+    repository = BettingRepository(session_factory)
+    strategy: StrategyConfig = load_strategy_config("config/strategy_config.yaml")
+
+    assert strategy.devig_method == DevigMethod.WORST_CASE
+
+    try:
+        await init_db(engine)
+
+        transport = _build_mock_odds_api_transport(now)
+        async with OddsApiClient(
+            api_key="test-key",
+            sharp_sources=strategy.sharp_books,
+            transport=transport,
+        ) as client:
+            fetch_result = await client.fetch_odds(sport="soccer_epl")
+
+        # 1) First pass: worst_case devig -> +EV signal emitted & persisted
+        emitted_first = await process_fetch_result(
+            fetch_result,
+            repository=repository,
+            strategy=strategy,
+            bankroll_eur=1000.0,
+            kelly_fraction=0.25,
+            max_event_exposure_pct=0.03,
+            now=now,
+        )
+        assert len(emitted_first) == 1
+        saved_signal_row, signal = emitted_first[0]
+        assert signal.selection == "Arsenal"
+        assert signal.bookmaker == "olybet"
+        assert signal.rules_profile == RulesProfile.SOCCER_90M_3WAY
+        assert signal.ev_pct >= strategy.ev_thresholds.min_ev_pct
+        assert signal.recommended_stake_eur > 0.0
+        assert signal.recommended_stake_eur % strategy.stake_rounding_step_eur == 0.0
+
+        # 2) Second pass immediately after with unchanged EV: blocked by dedupe cooldown
+        emitted_second = await process_fetch_result(
+            fetch_result,
+            repository=repository,
+            strategy=strategy,
+            bankroll_eur=1000.0,
+            kelly_fraction=0.25,
+            max_event_exposure_pct=0.03,
+            now=now + timedelta(minutes=1),
+        )
+        assert emitted_second == []
+
+        # 3) Log a paper bet from the emitted signal
+        bet_row = await repository.save_bet(
+            BetRecord(
+                canonical_event_id=signal.canonical_event_id,
+                dedupe_key=signal.dedupe_key,
+                bookmaker=signal.bookmaker,
+                market=signal.market,
+                selection=signal.selection,
+                rules_profile=signal.rules_profile,
+                signal_odds=signal.offered_odds,
+                placed_odds=signal.offered_odds,
+                stake_eur=signal.recommended_stake_eur,
+                mode=BetMode.PAPER,
+                tax_regime=TaxRegime.EMTA_LICENSED,
+                placed_at=now,
+            ),
+            signal_id=saved_signal_row.id,
+        )
+        assert bet_row.id is not None
+
+        # 4) Run CLV worker within <= 2 minutes of kickoff
+        clv_worker = ClvWorker(
+            repository,
+            devig_method=strategy.devig_method,
+            sharp_books=strategy.sharp_books,
+        )
+        updated_count = await clv_worker.run_once(now=now)
+        assert updated_count == 1
+
+        async with session_factory() as session:
+            refreshed_bet = (
+                await session.execute(select(BetRow).where(BetRow.id == bet_row.id))
+            ).scalar_one()
+            all_signals = (await session.execute(select(SignalRow))).scalars().all()
+
+        assert len(all_signals) == 1
+        assert refreshed_bet.closing_fair_prob is not None
+        assert 0.45 < refreshed_bet.closing_fair_prob < 0.50
+        expected_clv = calculate_clv(
+            refreshed_bet.placed_odds,
+            refreshed_bet.closing_fair_prob,
+        )
+        assert refreshed_bet.clv_pct == expected_clv
+        assert refreshed_bet.clv_pct > 0.0
+    finally:
+        await engine.dispose()
+
+
+async def test_dry_run_mode_executes_cleanly(capsys) -> None:
+    """Verify `--dry-run` runner executes end-to-end without real API keys."""
+    now = datetime(2026, 12, 26, 20, 0, tzinfo=UTC)
+    app_cfg = AppConfig(
+        settings=Settings(_env_file=None, bankroll_eur=1000.0, kelly_fraction=0.25),
+        strategy=load_strategy_config("config/strategy_config.yaml"),
+    )
+    summary = await run_dry_run(app_config=app_cfg, now=now)
+
+    captured = capsys.readouterr().out
+    assert summary["snapshots"] == 6
+    assert summary["signals"] == 1
+    assert summary["clv_updated"] == 1
+    assert "[DRY-RUN SIGNAL #" in captured
+    assert "[DRY-RUN SUMMARY]" in captured
