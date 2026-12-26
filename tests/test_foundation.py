@@ -6,7 +6,6 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 from sqlalchemy import inspect, select, text
-from sqlalchemy.exc import IntegrityError
 
 from src.core.config import (
     AppConfig,
@@ -119,7 +118,8 @@ def test_load_strategy_config_defaults() -> None:
     cfg = load_strategy_config("config/strategy_config.yaml")
 
     assert isinstance(cfg, StrategyConfig)
-    assert cfg.devig_method == "power"
+    assert cfg.devig_method == DevigMethod.WORST_CASE
+    assert cfg.devig_method == "worst_case"
     assert cfg.ev_thresholds.min_ev_pct == 0.025
     assert cfg.ev_thresholds.steam_min_ev_pct == 0.015
     assert cfg.ev_thresholds.high_conviction_ev_pct == 0.05
@@ -153,7 +153,7 @@ def test_load_app_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert isinstance(app_cfg, AppConfig)
     assert app_cfg.settings.bankroll_eur == 3000.0
     assert app_cfg.settings.kelly_fraction == 0.2
-    assert app_cfg.strategy.devig_method == "power"
+    assert app_cfg.strategy.devig_method == "worst_case"
     assert app_cfg.strategy.max_sharp_vig == 0.04
 
 
@@ -205,7 +205,13 @@ def test_enums_have_expected_values() -> None:
         "offshore",
         "crypto_exchange",
     }
-    assert {e.value for e in DevigMethod} == {"power", "multiplicative", "additive", "shin"}
+    assert {e.value for e in DevigMethod} == {
+        "power",
+        "multiplicative",
+        "additive",
+        "shin",
+        "worst_case",
+    }
     assert {e.value for e in SignalType} == {"ev", "steam", "clv"}
     assert {e.value for e in BetMode} == {"paper", "live"}
     assert {e.value for e in BetStatus} == {"pending", "placed", "won", "lost", "void", "pushed"}
@@ -252,8 +258,14 @@ def test_valid_domain_models() -> None:
         ev_pct=0.08,
         sharp_vig=0.025,
         recommended_stake_eur=25.0,
+        telegram_message_id=4242,
+        trap_status="clean",
+        sent_at=datetime(2026, 12, 26, 20, 0, tzinfo=UTC),
     )
     assert signal.created_at.tzinfo == UTC
+    assert signal.telegram_message_id == 4242
+    assert signal.trap_status == "clean"
+    assert signal.sent_at is not None
 
     bet = BetRecord(
         canonical_event_id="soccer_epl_2026_ars_che",
@@ -419,34 +431,51 @@ def test_domain_models_validation_errors() -> None:
 # ---------------------------------------------------------------------------
 
 
-async def _inspect_schema(engine) -> tuple[set[str], list[dict], set[str], list[dict]]:
+async def _inspect_schema(
+    engine,
+) -> tuple[set[str], list[dict], set[str], list[dict], dict[str, dict]]:
     async with engine.connect() as conn:
         tables = set(await conn.run_sync(lambda sc: inspect(sc).get_table_names()))
         signal_indexes = await conn.run_sync(lambda sc: inspect(sc).get_indexes("signals"))
         signal_uniques = await conn.run_sync(
             lambda sc: inspect(sc).get_unique_constraints("signals")
         )
+        signal_columns = {
+            col["name"]: col
+            for col in await conn.run_sync(lambda sc: inspect(sc).get_columns("signals"))
+        }
         bet_columns = {
             col["name"] for col in await conn.run_sync(lambda sc: inspect(sc).get_columns("bets"))
         }
-    return tables, signal_indexes, bet_columns, signal_uniques
+    return tables, signal_indexes, bet_columns, signal_uniques, signal_columns
 
 
 async def test_sqlite_schema_in_memory() -> None:
     engine = create_sqlite_async_engine("sqlite+aiosqlite:///:memory:")
     try:
         await init_db(engine)
-        tables, signal_indexes, bet_columns, signal_uniques = await _inspect_schema(engine)
+        tables, signal_indexes, bet_columns, signal_uniques, signal_columns = (
+            await _inspect_schema(engine)
+        )
 
         assert tables == EXPECTED_TABLES
-        assert any(idx["name"] == "ix_signals_dedupe_key" for idx in signal_indexes)
+        assert any(
+            idx["name"] == "ix_signals_dedupe_key_sent_at"
+            and idx["column_names"] == ["dedupe_key", "sent_at"]
+            and not idx.get("unique")
+            for idx in signal_indexes
+        )
         has_unique_dedupe = any(
             uq["column_names"] == ["dedupe_key"] for uq in signal_uniques
         ) or any(
             idx.get("unique") and idx.get("column_names") == ["dedupe_key"]
             for idx in signal_indexes
         )
-        assert has_unique_dedupe
+        assert not has_unique_dedupe
+        assert {"telegram_message_id", "trap_status", "sent_at"}.issubset(signal_columns)
+        assert signal_columns["telegram_message_id"]["nullable"] is True
+        assert signal_columns["trap_status"]["nullable"] is True
+        assert signal_columns["sent_at"]["nullable"] is True
         assert {
             "signal_odds",
             "placed_odds",
@@ -467,9 +496,15 @@ async def test_sqlite_file_wal_pragmas_and_crud(tmp_path: Path) -> None:
     try:
         await init_db(engine)
 
-        tables, signal_indexes, bet_columns, _ = await _inspect_schema(engine)
+        tables, signal_indexes, bet_columns, _, signal_columns = await _inspect_schema(engine)
         assert tables == EXPECTED_TABLES
-        assert any(idx["name"] == "ix_signals_dedupe_key" for idx in signal_indexes)
+        assert any(
+            idx["name"] == "ix_signals_dedupe_key_sent_at"
+            and idx["column_names"] == ["dedupe_key", "sent_at"]
+            and not idx.get("unique")
+            for idx in signal_indexes
+        )
+        assert {"telegram_message_id", "trap_status", "sent_at"}.issubset(signal_columns)
         assert {
             "signal_odds",
             "placed_odds",
@@ -528,6 +563,9 @@ async def test_sqlite_file_wal_pragmas_and_crud(tmp_path: Path) -> None:
                 ev_pct=0.078,
                 sharp_vig=0.024,
                 recommended_stake_eur=20.0,
+                telegram_message_id=101,
+                trap_status="clean",
+                sent_at=datetime(2026, 12, 26, 18, 0, tzinfo=UTC),
             )
             account_row = BookmakerAccountRow(
                 bookmaker="olybet",
@@ -584,7 +622,7 @@ async def test_sqlite_file_wal_pragmas_and_crud(tmp_path: Path) -> None:
             assert fetched_bet.tax_regime == "emta_licensed"
             assert fetched_account.balance_eur == 1000.0
 
-        # Verify unique constraint on signals.dedupe_key
+        # Verify multiple signals with the same dedupe_key and different sent_at succeed
         async with session_factory() as session:
             session.add(
                 SignalRow(
@@ -597,15 +635,32 @@ async def test_sqlite_file_wal_pragmas_and_crud(tmp_path: Path) -> None:
                     bookmaker="olybet",
                     signal_type=SignalType.EV.value,
                     rules_profile=RulesProfile.SOCCER_90M_3WAY.value,
-                    offered_odds=2.45,
+                    offered_odds=2.60,
                     fair_prob=0.44,
                     fair_odds=2.273,
-                    ev_pct=0.078,
+                    ev_pct=0.144,
                     sharp_vig=0.024,
-                    recommended_stake_eur=20.0,
+                    recommended_stake_eur=30.0,
+                    telegram_message_id=102,
+                    trap_status="clean",
+                    sent_at=datetime(2026, 12, 26, 18, 30, tzinfo=UTC),
                 )
             )
-            with pytest.raises(IntegrityError):
-                await session.commit()
+            await session.commit()
+
+        async with session_factory() as session:
+            repeated_signals = (
+                await session.execute(
+                    select(SignalRow)
+                    .where(
+                        SignalRow.dedupe_key
+                        == "ev:soccer_epl_2026_liv_mci:olybet:h2h:Liverpool"
+                    )
+                    .order_by(SignalRow.sent_at.asc())
+                )
+            ).scalars().all()
+            assert len(repeated_signals) == 2
+            assert [s.telegram_message_id for s in repeated_signals] == [101, 102]
+            assert repeated_signals[0].sent_at != repeated_signals[1].sent_at
     finally:
         await engine.dispose()

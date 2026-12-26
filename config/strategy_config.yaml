@@ -1,6 +1,6 @@
 # V1 Strategy Configuration (100% deterministic parameters)
 
-devig_method: "power"
+devig_method: "worst_case"
 
 ev_thresholds:
   min_ev_pct: 0.025

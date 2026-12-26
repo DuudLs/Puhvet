@@ -139,13 +139,13 @@ class OddsSnapshotRow(Base):
 
 
 class SignalRow(Base):
-    """Generated betting signal (+EV, steam, or CLV) with idempotent dedupe key."""
+    """Generated betting signal (+EV, steam, or CLV) with composite dedupe/sent index."""
 
     __tablename__ = "signals"
-    __table_args__ = (Index("ix_signals_dedupe_key", "dedupe_key"),)
+    __table_args__ = (Index("ix_signals_dedupe_key_sent_at", "dedupe_key", "sent_at"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    dedupe_key: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
+    dedupe_key: Mapped[str] = mapped_column(String(255), nullable=False)
     canonical_event_id: Mapped[str] = mapped_column(
         String(255),
         ForeignKey("canonical_events.canonical_event_id"),
@@ -165,6 +165,9 @@ class SignalRow(Base):
     ev_pct: Mapped[float] = mapped_column(Float, nullable=False)
     sharp_vig: Mapped[float] = mapped_column(Float, nullable=False)
     recommended_stake_eur: Mapped[float] = mapped_column(Float, nullable=False)
+    telegram_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    trap_status: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         index=True,

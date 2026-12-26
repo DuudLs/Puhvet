@@ -24,7 +24,7 @@ Authoritative engineering guide for AI agents and `/swarm` workers operating in 
   - `test(scope): ...`
   - `chore(scope): ...`
 - **`/swarm` Worker Restriction**: In `/swarm` mode, sub-agents/workers **MUST NOT** run `git add`, `git commit`, or `git push`. Only the coordinator stages, commits, and pushes after integration and verification.
-- **Mandatory Pre-Commit Checks**: Before EVERY commit, both `.venv/bin/ruff check .` and `.venv/bin/pytest -q` must pass with **0 errors**.
+- **Mandatory Pre-Commit Checks**: Before EVERY commit, both `uv run ruff check .` and `uv run pytest -q` must pass with **0 errors**.
 - **Strictly Forbidden**:
   - `git push --force`
   - `--no-verify`

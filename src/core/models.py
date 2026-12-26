@@ -36,6 +36,7 @@ class DevigMethod(StrEnum):
     MULTIPLICATIVE = "multiplicative"
     ADDITIVE = "additive"
     SHIN = "shin"
+    WORST_CASE = "worst_case"
 
 
 class SignalType(StrEnum):
@@ -150,6 +151,9 @@ class Signal(_ContractModel):
     ev_pct: float
     sharp_vig: float = Field(ge=0.0)
     recommended_stake_eur: float = Field(ge=0.0)
+    telegram_message_id: int | None = None
+    trap_status: str | None = None
+    sent_at: datetime | None = None
     created_at: datetime = Field(default_factory=_utc_now)
 
 

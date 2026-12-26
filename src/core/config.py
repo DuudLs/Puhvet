@@ -7,6 +7,8 @@ import yaml
 from pydantic import BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from src.core.models import DevigMethod
+
 
 class Settings(BaseSettings):
     """Environment-backed runtime settings."""
@@ -48,7 +50,7 @@ class CooldownConfig(BaseModel):
 class StrategyConfig(BaseModel):
     """Deterministic betting strategy configuration loaded from YAML."""
 
-    devig_method: str = "power"
+    devig_method: DevigMethod = DevigMethod.WORST_CASE
     ev_thresholds: EvThresholdsConfig = Field(default_factory=EvThresholdsConfig)
     max_sharp_vig: float = Field(default=0.04, gt=0.0, le=0.2)
     max_ev_palpable_error: float = Field(default=0.20, gt=0.0)
