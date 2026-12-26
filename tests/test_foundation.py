@@ -454,8 +454,8 @@ async def test_sqlite_schema_in_memory() -> None:
     engine = create_sqlite_async_engine("sqlite+aiosqlite:///:memory:")
     try:
         await init_db(engine)
-        tables, signal_indexes, bet_columns, signal_uniques, signal_columns = (
-            await _inspect_schema(engine)
+        tables, signal_indexes, bet_columns, signal_uniques, signal_columns = await _inspect_schema(
+            engine
         )
 
         assert tables == EXPECTED_TABLES
@@ -603,9 +603,7 @@ async def test_sqlite_file_wal_pragmas_and_crud(tmp_path: Path) -> None:
                 )
             ).scalar_one()
             fetched_bet = (
-                await session.execute(
-                    select(BetRow).where(BetRow.signal_id == fetched_signal.id)
-                )
+                await session.execute(select(BetRow).where(BetRow.signal_id == fetched_signal.id))
             ).scalar_one()
             fetched_account = (
                 await session.execute(
@@ -650,15 +648,19 @@ async def test_sqlite_file_wal_pragmas_and_crud(tmp_path: Path) -> None:
 
         async with session_factory() as session:
             repeated_signals = (
-                await session.execute(
-                    select(SignalRow)
-                    .where(
-                        SignalRow.dedupe_key
-                        == "ev:soccer_epl_2026_liv_mci:olybet:h2h:Liverpool"
+                (
+                    await session.execute(
+                        select(SignalRow)
+                        .where(
+                            SignalRow.dedupe_key
+                            == "ev:soccer_epl_2026_liv_mci:olybet:h2h:Liverpool"
+                        )
+                        .order_by(SignalRow.sent_at.asc())
                     )
-                    .order_by(SignalRow.sent_at.asc())
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             assert len(repeated_signals) == 2
             assert [s.telegram_message_id for s in repeated_signals] == [101, 102]
             assert repeated_signals[0].sent_at != repeated_signals[1].sent_at

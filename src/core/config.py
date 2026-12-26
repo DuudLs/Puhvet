@@ -71,9 +71,7 @@ class StrategyConfig(BaseModel):
     @model_validator(mode="after")
     def _validate_ev_bounds(self) -> Self:
         if self.max_ev_palpable_error <= self.ev_thresholds.min_ev_pct:
-            raise ValueError(
-                "max_ev_palpable_error must be greater than ev_thresholds.min_ev_pct"
-            )
+            raise ValueError("max_ev_palpable_error must be greater than ev_thresholds.min_ev_pct")
         return self
 
 
