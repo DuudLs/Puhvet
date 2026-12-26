@@ -86,6 +86,18 @@ def _signal_to_row(signal: Signal, *, sent_at: datetime | None = None) -> Signal
     )
 
 
+def apply_exchange_commission(
+    odds_decimal: float,
+    bookmaker: str,
+    exchange_commission_pct: Mapping[str, float],
+) -> float:
+    """Compute net decimal odds after exchange commission: ``1 + (odds - 1) * (1 - c)``."""
+    commission = exchange_commission_pct.get(bookmaker.strip().lower(), 0.0)
+    if commission <= 0.0:
+        return odds_decimal
+    return 1.0 + (odds_decimal - 1.0) * (1.0 - commission)
+
+
 def _select_sharp_market_odds(
     snapshots: Sequence[OddsSnapshot],
     sharp_books: Sequence[str],
@@ -159,13 +171,20 @@ async def process_fetch_result(
 
     emitted: list[tuple[SignalRow, Signal]] = []
     devig_method = DevigMethod(strategy.devig_method)
+    allowed_soft = {b.strip().lower() for b in strategy.allowed_soft_bookmakers if b.strip()}
+    candidates_by_outcome: dict[tuple[str, str, str], list[tuple[Signal, str]]] = {}
 
     for (event_id, market, _line, rules_profile), group_snaps in grouped.items():
         sport, league = event_meta.get(event_id, ("unknown", "unknown"))
         if allowed_leagues and league not in allowed_leagues:
             continue
 
-        soft_snaps = [snap for snap in group_snaps if not snap.is_sharp]
+        soft_snaps = [
+            snap
+            for snap in group_snaps
+            if not snap.is_sharp
+            and (not allowed_soft or snap.bookmaker.strip().lower() in allowed_soft)
+        ]
         if not soft_snaps:
             continue
 
@@ -181,6 +200,11 @@ async def process_fetch_result(
                 continue
 
             sharp_book, sharp_odds_map = sharp_pick
+            net_offered_odds = apply_exchange_commission(
+                soft.odds_decimal,
+                soft.bookmaker,
+                strategy.exchange_commission_pct,
+            )
             try:
                 devig_result = devig_odds(
                     sharp_odds_map,
@@ -203,7 +227,7 @@ async def process_fetch_result(
                     market=market,
                     selection=soft.selection,
                     bookmaker=soft.bookmaker,
-                    offered_odds=soft.odds_decimal,
+                    offered_odds=net_offered_odds,
                     soft_rules_profile=soft.rules_profile,
                     devig_result=devig_result,
                     bankroll_eur=bankroll_eur,
@@ -235,20 +259,49 @@ async def process_fetch_result(
             if not allowed:
                 continue
 
-            saved_row = await repository.add_signal(
-                _signal_to_row(signal, sent_at=current_time),
-            )
-            if dry_run:
-                print(
-                    f"[DRY-RUN SIGNAL #{saved_row.id}] {signal.canonical_event_id} | "
-                    f"{signal.market} | {signal.selection} @ {signal.bookmaker} "
-                    f"{signal.offered_odds:.2f} (fair {signal.fair_odds:.3f}, "
-                    f"EV {signal.ev_pct * 100:+.2f}%, stake {signal.recommended_stake_eur:.2f} EUR)"
-                )
-            elif telegram_bot is not None:
-                await telegram_bot.send_signal(signal, saved_row.id)
+            outcome_key = (event_id, market, soft.selection)
+            candidates_by_outcome.setdefault(outcome_key, []).append((signal, sharp_book))
 
-            emitted.append((saved_row, signal))
+    for candidates in candidates_by_outcome.values():
+        candidates.sort(key=lambda item: (item[0].offered_odds, item[0].ev_pct), reverse=True)
+        best_signal, best_sharp_book = candidates[0]
+        alternatives = [alt_sig for alt_sig, _ in candidates[1:]]
+
+        saved_row = await repository.add_signal(
+            _signal_to_row(best_signal, sent_at=current_time),
+        )
+        telegram_msg_id: int | None = None
+        if dry_run:
+            also_suffix = ""
+            if alternatives:
+                also_parts = ", ".join(
+                    f"{alt.bookmaker} {alt.offered_odds:.2f} ({alt.ev_pct * 100:+.1f}%)"
+                    for alt in alternatives
+                )
+                also_suffix = f" | Also @: {also_parts}"
+            print(
+                f"[DRY-RUN SIGNAL #{saved_row.id}] {best_signal.canonical_event_id} | "
+                f"{best_signal.market} | {best_signal.selection} @ {best_signal.bookmaker} "
+                f"{best_signal.offered_odds:.2f} (Sharp: {best_sharp_book} vig "
+                f"{best_signal.sharp_vig * 100:.2f}%, fair {best_signal.fair_odds:.3f}, "
+                f"EV {best_signal.ev_pct * 100:+.2f}%, "
+                f"stake {best_signal.recommended_stake_eur:.2f} EUR){also_suffix}"
+            )
+        elif telegram_bot is not None:
+            telegram_msg_id = await telegram_bot.send_signal(
+                best_signal,
+                saved_row.id,
+                sharp_source=best_sharp_book,
+                also_at=alternatives,
+            )
+
+        # Persist covered alternatives with sent_at so subsequent cycles honor their cooldown.
+        for alt_signal in alternatives:
+            alt_row = _signal_to_row(alt_signal, sent_at=current_time)
+            alt_row.telegram_message_id = telegram_msg_id
+            await repository.add_signal(alt_row)
+
+        emitted.append((saved_row, best_signal))
 
     return emitted
 

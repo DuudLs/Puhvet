@@ -137,7 +137,11 @@ def _make_context() -> MagicMock:
 
 def test_format_signal_message_contains_required_fields() -> None:
     signal = _make_signal()
-    text = format_signal_message(signal)
+    text = format_signal_message(
+        signal,
+        sharp_source="pinnacle",
+        also_at=[("bookie1", 3.25, 0.097), ("bookie2", 3.15, 0.064)],
+    )
 
     assert "epl_arsenal_chelsea_20261227" in text
     assert "soccer_epl" in text
@@ -145,9 +149,11 @@ def test_format_signal_message_contains_required_fields() -> None:
     assert "Arsenal" in text
     assert "soccer_90m_3way" in text
     assert "bet365 @ 2.15" in text
+    assert "Sharp: pinnacle (vig: 2.10%)" in text
     assert "1.98" in text
     assert "+8.57%" in text or "+8.58%" in text
     assert "25.00 EUR" in text
+    assert "Also @: bookie1 3.25 (+9.7%), bookie2 3.15 (+6.4%)" in text
 
 
 def test_format_signal_message_supports_signal_row_and_status_note() -> None:
@@ -238,13 +244,20 @@ async def test_send_signal_sends_keyboard_and_persists_message_id() -> None:
     signal_bot = TelegramSignalBot(bot=bot, chat_id="-100111222", repository=repo)
     signal = _make_signal()
 
-    message_id = await signal_bot.send_signal(signal, signal_id=17)
+    message_id = await signal_bot.send_signal(
+        signal,
+        signal_id=17,
+        sharp_source="pinnacle",
+        also_at=[("coolbet", 2.12, 0.071)],
+    )
 
     assert message_id == 9001
     bot.send_message.assert_awaited_once()
     call_kwargs = bot.send_message.await_args.kwargs
     assert call_kwargs["chat_id"] == "-100111222"
     assert "bet365 @ 2.15" in call_kwargs["text"]
+    assert "Sharp: pinnacle (vig: 2.10%)" in call_kwargs["text"]
+    assert "Also @: coolbet 2.12 (+7.1%)" in call_kwargs["text"]
     markup = call_kwargs["reply_markup"]
     buttons = [btn for row in markup.inline_keyboard for btn in row]
     assert [b.callback_data for b in buttons] == ["p:17", "r:17", "s:17"]

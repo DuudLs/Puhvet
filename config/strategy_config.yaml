@@ -25,3 +25,11 @@ allowed_leagues:
 
 sharp_books:
   - pinnacle
+
+# Optional soft bookmaker allowlist (empty = allow all soft bookmakers).
+# Example: [coolbet, nordicbet, unibet_eu, betsson, matchbook, marathonbet]
+allowed_soft_bookmakers: []
+
+exchange_commission_pct:
+  matchbook: 0.02
+  betfair_ex_eu: 0.05

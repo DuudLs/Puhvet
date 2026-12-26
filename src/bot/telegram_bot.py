@@ -74,7 +74,31 @@ def _get_field(obj: Any, *names: str, default: Any = None) -> Any:
     return default
 
 
-def format_signal_message(signal: Signal | Any, *, status_note: str | None = None) -> str:
+def _format_also_at_line(
+    also_at: Sequence[Signal | tuple[str, float, float]] | None,
+) -> str | None:
+    """Format compact secondary-bookmaker line for grouped `(event, market, selection)` alerts."""
+    if not also_at:
+        return None
+    parts: list[str] = []
+    for item in also_at:
+        if isinstance(item, tuple):
+            bookie, odds, ev_pct = item
+        else:
+            bookie = str(_get_field(item, "bookmaker"))
+            odds = float(_get_field(item, "offered_odds"))
+            ev_pct = float(_get_field(item, "ev_pct"))
+        parts.append(f"{bookie} {_format_odds(odds)} ({ev_pct * 100:+.1f}%)")
+    return f"Also @: {', '.join(parts)}"
+
+
+def format_signal_message(
+    signal: Signal | Any,
+    *,
+    status_note: str | None = None,
+    sharp_source: str | None = None,
+    also_at: Sequence[Signal | tuple[str, float, float]] | None = None,
+) -> str:
     """Format an actionable betting signal for fast Telegram reading."""
     signal_type = _get_field(signal, "signal_type", default="ev")
     signal_type_str = str(getattr(signal_type, "value", signal_type)).upper()
@@ -85,7 +109,10 @@ def format_signal_message(signal: Signal | Any, *, status_note: str | None = Non
     fair_odds = float(_get_field(signal, "fair_odds"))
     fair_prob = float(_get_field(signal, "fair_prob"))
     ev_pct = float(_get_field(signal, "ev_pct"))
+    sharp_vig = float(_get_field(signal, "sharp_vig", default=0.0))
     stake_eur = float(_get_field(signal, "recommended_stake_eur"))
+    resolved_sharp = sharp_source or _get_field(signal, "sharp_source", "sharp_book")
+    sharp_label = str(resolved_sharp) if resolved_sharp else "sharp"
 
     lines = [
         f"[{signal_type_str}] Signal",
@@ -95,10 +122,14 @@ def format_signal_message(signal: Signal | Any, *, status_note: str | None = Non
         f"Selection: {_get_field(signal, 'selection')}",
         f"Rules: {rules_str}",
         f"Bookmaker: {_get_field(signal, 'bookmaker')} @ {_format_odds(offered_odds)}",
+        f"Sharp: {sharp_label} (vig: {sharp_vig * 100:.2f}%)",
         f"Fair Odds: {_format_odds(fair_odds)} ({fair_prob * 100:.1f}%)",
         f"EV: {_format_pct(ev_pct)}",
         f"Recommended Stake: {stake_eur:.2f} EUR",
     ]
+    also_line = _format_also_at_line(also_at)
+    if also_line:
+        lines.append(also_line)
     if status_note:
         lines.extend(["", f"Status: {status_note}"])
     return "\n".join(lines)
@@ -323,13 +354,20 @@ class TelegramSignalBot:
         self._api_status_provider = api_status_provider
         self._feed_down_threshold_seconds = feed_down_threshold_seconds
 
-    async def send_signal(self, signal: Signal, signal_id: int) -> int:
+    async def send_signal(
+        self,
+        signal: Signal,
+        signal_id: int,
+        *,
+        sharp_source: str | None = None,
+        also_at: Sequence[Signal | tuple[str, float, float]] | None = None,
+    ) -> int:
         """Send a signal alert with inline buttons and persist ``telegram_message_id``."""
         if signal.recommended_stake_eur <= 0.0:
             raise ValueError(
                 "Refusing to send Telegram signal with non-positive recommended_stake_eur"
             )
-        text = format_signal_message(signal)
+        text = format_signal_message(signal, sharp_source=sharp_source, also_at=also_at)
         keyboard = build_signal_keyboard(signal_id)
         message = await self._bot.send_message(
             chat_id=self._chat_id,

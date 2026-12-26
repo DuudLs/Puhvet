@@ -137,6 +137,8 @@ def test_load_strategy_config_defaults() -> None:
         "basketball_euroleague",
     ]
     assert cfg.sharp_books == ["pinnacle"]
+    assert cfg.allowed_soft_bookmakers == []
+    assert cfg.exchange_commission_pct == {"matchbook": 0.02, "betfair_ex_eu": 0.05}
 
 
 def test_load_app_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -165,6 +167,8 @@ def test_load_app_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         ("max_sharp_vig: 0.0\n", ValidationError),
         ("stake_rounding_step_eur: -5.0\n", ValidationError),
         ("cooldown:\n  per_event_minutes: -1\n", ValidationError),
+        ("exchange_commission_pct:\n  matchbook: 1.0\n", ValidationError),
+        ("exchange_commission_pct:\n  matchbook: -0.01\n", ValidationError),
     ],
 )
 def test_load_strategy_config_rejects_invalid(

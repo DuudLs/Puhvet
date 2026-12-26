@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Self
 
 import yaml
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from src.core.models import DevigMethod
@@ -66,6 +66,33 @@ class StrategyConfig(BaseModel):
         ]
     )
     sharp_books: list[str] = Field(default_factory=lambda: ["pinnacle"])
+    allowed_soft_bookmakers: list[str] = Field(default_factory=list)
+    exchange_commission_pct: dict[str, float] = Field(
+        default_factory=lambda: {
+            "matchbook": 0.02,
+            "betfair_ex_eu": 0.05,
+        }
+    )
+
+    @field_validator("allowed_soft_bookmakers")
+    @classmethod
+    def _normalize_allowed_soft_bookmakers(cls, value: list[str]) -> list[str]:
+        return [item.strip().lower() for item in value if item.strip()]
+
+    @field_validator("exchange_commission_pct")
+    @classmethod
+    def _validate_exchange_commission(cls, value: dict[str, float]) -> dict[str, float]:
+        normalized: dict[str, float] = {}
+        for book, commission in value.items():
+            key = book.strip().lower()
+            if not key:
+                raise ValueError("Exchange bookmaker name must not be empty")
+            if not (0.0 <= commission < 1.0):
+                raise ValueError(
+                    f"exchange_commission_pct[{key!r}] must be in [0.0, 1.0), got {commission}"
+                )
+            normalized[key] = commission
+        return normalized
 
     @model_validator(mode="after")
     def _validate_ev_bounds(self) -> Self:
