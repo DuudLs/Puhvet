@@ -1,0 +1,28 @@
+# V1 Strategy Configuration (100% deterministic parameters)
+
+devig_method: "power"
+
+ev_thresholds:
+  min_ev_pct: 0.025
+  steam_min_ev_pct: 0.015
+  high_conviction_ev_pct: 0.05
+
+max_sharp_vig: 0.04
+max_ev_palpable_error: 0.20
+stake_rounding_step_eur: 5.0
+
+cooldown:
+  per_event_minutes: 30
+  per_market_minutes: 15
+  bookmaker_cooldown_minutes: 60
+
+allowed_leagues:
+  - soccer_epl
+  - soccer_uefa_champs_league
+  - tennis_atp
+  - mma_ufc
+  - basketball_nba
+  - basketball_euroleague
+
+sharp_books:
+  - pinnacle
